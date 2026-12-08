@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Literal
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+IntentType = Literal[
+    "risk_check",
+    "completeness",
+    "counterfactual",
+    "optimize_loan_amount",
+]
+
+
+class ExtractedCreditRequest(BaseModel):
+    intent: IntentType = Field(
+        description=(
+            "Intenção principal: 'risk_check' para avaliar se um pedido específico será "
+            "aprovado/negado ou o risco; 'completeness' quando o usuário pergunta explicitamente "
+            "se faltam dados ou se já dá para decidir; 'counterfactual' para perguntar o que "
+            "precisaria mudar para aprovar; 'optimize_loan_amount' para perguntar o maior valor "
+            "ou limite máximo de empréstimo que pode ser aprovado/solicitado sem alto risco/negativa."
+        )
+    )
+    person_age: float | None = Field(default=None, description="Idade da pessoa em anos.")
+    person_income: float | None = Field(default=None, description="Renda anual da pessoa.")
+    person_home_ownership: str | None = Field(
+        default=None,
+        description="Situação de moradia conforme o dataset (ex.: RENT, OWN, MORTGAGE, OTHER).",
+    )
+    person_emp_length: float | None = Field(
+        default=None, description="Tempo de emprego/experiência profissional em anos."
+    )
+    loan_intent: str | None = Field(
+        default=None,
+        description="Finalidade do empréstimo conforme o dataset (ex.: PERSONAL, EDUCATION, MEDICAL, VENTURE, HOMEIMPROVEMENT, DEBTCONSOLIDATION).",
+    )
+    loan_grade: str | None = Field(
+        default=None, description="Nota/categoria do empréstimo no dataset (ex.: A, B, C, D, E, F, G)."
+    )
+    loan_amnt: float | None = Field(default=None, description="Valor solicitado do empréstimo.")
+    loan_int_rate: float | None = Field(default=None, description="Taxa de juros do empréstimo.")
+    loan_percent_income: float | None = Field(
+        default=None,
+        description="Percentual/proporção da renda comprometida pelo empréstimo (ex.: 0.25 para 25%).",
+    )
+    cb_person_default_on_file: str | None = Field(
+        default=None, description="Histórico de inadimplência no cadastro ('Y' ou 'N')."
+    )
+    cb_person_cred_hist_length: float | None = Field(
+        default=None, description="Tempo de histórico de crédito em anos."
+    )
+
+
+def get_genai_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "Chave da API não encontrada. Defina GEMINI_API_KEY no ambiente ou no arquivo .env."
+        )
+    return genai.Client(api_key=api_key)
+
+
+def _map_categorical_labels(
+    extracted: ExtractedCreditRequest,
+    category_mappings: dict[str, dict[str, int]],
+) -> dict[str, Any]:
+    known_inputs: dict[str, Any] = {}
+    raw_dict = extracted.model_dump(exclude={"intent"})
+
+    for key, val in raw_dict.items():
+        if val is None:
+            continue
+
+        if key in category_mappings and isinstance(val, str):
+            mapping = category_mappings[key]
+            normalized = val.strip().upper()
+            # Busca direta ou por correspondência de chave normalizada
+            matched_code: int | None = None
+            for label, code in mapping.items():
+                if str(label).strip().upper() == normalized:
+                    matched_code = int(code)
+                    break
+
+            if matched_code is not None:
+                known_inputs[key] = matched_code
+            else:
+                # Mantém o valor bruto para que validate_known_inputs sinalize domínio inválido se aplicável
+                known_inputs[key] = val
+        else:
+            known_inputs[key] = val
+
+    return known_inputs
+
+
+def extract_intent_and_inputs(
+    user_message: str,
+    category_mappings: dict[str, dict[str, int]],
+    client: genai.Client | None = None,
+    model_name: str = DEFAULT_MODEL,
+) -> tuple[IntentType, dict[str, Any], ExtractedCreditRequest]:
+    genai_client = client or get_genai_client()
+
+    system_instruction = (
+        "Você extrai intenção e atributos de solicitação de crédito em português para um "
+        "motor lógico Z3. Preencha apenas os campos explícitos ou claramente expressos na "
+        "mensagem do usuário; use null quando não informado. Se o usuário mencionar percentual "
+        "de renda (ex.: 20%), converta para proporção decimal quando fizer sentido (0.20), "
+        "mas não invente valores ausentes."
+    )
+
+    response = genai_client.models.generate_content(
+        model=model_name,
+        contents=user_message,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=ExtractedCreditRequest,
+            temperature=0.0,
+        ),
+    )
+
+    if not response.text:
+        raise RuntimeError("O modelo não retornou conteúdo estruturado.")
+
+    parsed = ExtractedCreditRequest.model_validate_json(response.text)
+    known_inputs = _map_categorical_labels(parsed, category_mappings)
+    return parsed.intent, known_inputs, parsed
+
+
+def format_z3_response(
+    user_message: str,
+    intent: IntentType,
+    known_inputs: dict[str, Any],
+    z3_result: dict[str, Any],
+    client: genai.Client | None = None,
+    model_name: str = DEFAULT_MODEL,
+) -> str:
+    genai_client = client or get_genai_client()
+
+    system_instruction = (
+        "Você é o assistente conversacional de um sistema de análise de crédito que combina "
+        "Árvore de Decisão e o solver Z3. Responda em português, de forma clara, objetiva "
+        "e fiel estritamente aos dados fornecidos pelo Z3. "
+        "Regras obrigatórias:\n"
+        "1. Nunca invente decisões, números ou regras que não estejam no payload.\n"
+        "2. Quando status for 'incomplete', liste apenas os campos em 'missing_candidates' "
+        "(que já excluem os atributos presentes em 'entradas_mapeadas') como dados ainda não "
+        "informados que podem alterar a decisão — nunca os chame de 'obrigatórios' se já foram "
+        "fornecidos nem cite campos já presentes em 'entradas_mapeadas' como faltantes.\n"
+        "3. Quando 'found' for false e 'violations' estiver vazia, explique que não existe "
+        "atribuição satisfatível mantendo todos os valores fixados simultaneamente; não diga "
+        "que houve violação de domínio ou consistência."
+    )
+
+    payload = {
+        "mensagem_usuario": user_message,
+        "intencao_detectada": intent,
+        "entradas_mapeadas": known_inputs,
+        "resultado_z3": z3_result,
+    }
+
+    response = genai_client.models.generate_content(
+        model=model_name,
+        contents=json.dumps(payload, ensure_ascii=False, indent=2),
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.2,
+        ),
+    )
+
+    return response.text or "Não foi possível gerar a explicação textual no momento."

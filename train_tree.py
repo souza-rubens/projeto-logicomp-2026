@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import joblib
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -9,6 +10,7 @@ from sklearn.tree import DecisionTreeClassifier, plot_tree
 CSV_PATH = Path("data/credit_risk_dataset.csv")
 TARGET_COL = "loan_status"
 MODEL_DIR = Path("artifacts")
+BUNDLE_PATH = MODEL_DIR / "decision_tree_bundle.joblib"
 
 
 def load_and_clean_data(csv_path: Path = CSV_PATH) -> pd.DataFrame:
@@ -37,57 +39,46 @@ def encode_categoricals(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, dict[
     return encoded_df, mappings
 
 
-def main() -> None:
-    df_clean = load_and_clean_data()
-    df_encoded, category_mappings = encode_categoricals(df_clean)
+def train_and_save_bundle(
+    csv_path: Path = CSV_PATH,
+    output_path: Path = BUNDLE_PATH,
+    max_depth: int = 4,
+    random_state: int = 42,
+) -> dict:
+    df = load_and_clean_data(csv_path)
+    encoded_df, category_mappings = encode_categoricals(df)
 
-    X = df_encoded.drop(columns=[TARGET_COL])
-    y = df_encoded[TARGET_COL]
+    feature_cols = [c for c in encoded_df.columns if c != TARGET_COL]
+    X = encoded_df[feature_cols]
+    y = encoded_df[TARGET_COL]
 
-    # 80% treino / 20% teste conforme especificado
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
+        X, y, test_size=0.2, random_state=random_state, stratify=y
     )
 
-    # Limite de profundidade para manter a conversão para o Z3 legível e tratável
-    model = DecisionTreeClassifier(max_depth=4, random_state=42)
+    model = DecisionTreeClassifier(max_depth=max_depth, random_state=random_state)
     model.fit(X_train, y_train)
 
     y_pred = model.predict(X_test)
-    accuracy = accuracy_score(y_test, y_pred)
+    acc = accuracy_score(y_test, y_pred)
 
-    print(f"Registros após dropna: {len(df_clean)}")
-    print(f"Acurácia no conjunto de teste: {accuracy:.4f}\n")
-    print("Matriz de Confusão:")
-    print(confusion_matrix(y_test, y_pred))
-    print("\nRelatório de Classificação:")
-    print(classification_report(y_test, y_pred, target_names=["Aprovado (0)", "Negado (1)"]))
+    feature_min = {col: float(X[col].min()) for col in feature_cols}
+    feature_max = {col: float(X[col].max()) for col in feature_cols}
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     bundle = {
         "model": model,
-        "feature_names": list(X.columns),
+        "feature_names": feature_cols,
         "category_mappings": category_mappings,
-        "feature_min": X.min().to_dict(),
-        "feature_max": X.max().to_dict(),
+        "feature_min": feature_min,
+        "feature_max": feature_max,
+        "test_accuracy": float(acc),
     }
-    joblib.dump(bundle, MODEL_DIR / "decision_tree_bundle.joblib")
 
-    plt.figure(figsize=(20, 10))
-    plot_tree(
-        model,
-        feature_names=list(X.columns),
-        class_names=["Aprovado (0)", "Negado (1)"],
-        filled=True,
-        rounded=True,
-        fontsize=8,
-    )
-    plt.tight_layout()
-    plt.savefig(MODEL_DIR / "decision_tree.png", dpi=150)
-    plt.close()
-
-    print(f"Artefatos salvos em '{MODEL_DIR}/'.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, output_path)
+    return bundle
 
 
 if __name__ == "__main__":
-    main()
+    trained_bundle = train_and_save_bundle()
+    print(f"Bundle salvo em {BUNDLE_PATH} | Acurácia no teste: {trained_bundle['test_accuracy']:.4f}")

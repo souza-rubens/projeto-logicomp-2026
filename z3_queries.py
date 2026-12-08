@@ -1,12 +1,16 @@
+from __future__ import annotations
+
 from typing import Any
+
+import joblib
 from z3 import Int, Optimize, Solver, sat
+
 from tree_to_z3 import (
     BUNDLE_PATH,
     add_domain_and_consistency_constraints,
     create_z3_variables,
     extract_tree_rules,
 )
-import joblib
 
 
 def validate_known_inputs(
@@ -18,7 +22,6 @@ def validate_known_inputs(
     feature_max: dict[str, float] = bundle.get("feature_max", {})
 
     violations: list[dict[str, str]] = []
-
     provided = {k: v for k, v in known_inputs.items() if v is not None}
 
     for key, val in provided.items():
@@ -70,7 +73,6 @@ def validate_known_inputs(
                     ),
                 })
 
-    # Consistência entre loan_amnt, person_income e loan_percent_income
     has_amnt = "loan_amnt" in provided
     has_inc = "person_income" in provided
     has_pct = "loan_percent_income" in provided
@@ -89,7 +91,6 @@ def validate_known_inputs(
         elif inc > 0 and has_pct:
             pct = float(provided["loan_percent_income"])
             expected_pct = amnt / inc
-            # Tolerância de 0.01 para acomodar arredondamentos típicos do dataset
             if abs(expected_pct - pct) > 0.01:
                 violations.append({
                     "constraint": "consistency:loan_percent_income",
@@ -133,6 +134,63 @@ def _add_known_inputs(solver: Solver, z3_vars: dict[str, Any], known_inputs: dic
         if val is None or key not in z3_vars:
             continue
         solver.add(z3_vars[key] == val)
+
+
+def check_completeness_and_decision(
+    bundle: dict[str, Any], known_inputs: dict[str, Any]
+) -> dict[str, Any]:
+    validation = validate_known_inputs(bundle, known_inputs)
+    if not validation["valid"]:
+        return {
+            "status": "invalid_or_inconsistent",
+            "valid": False,
+            "violations": validation["violations"],
+        }
+
+    s0, vars0, status0 = _new_base_solver(bundle)
+    _add_known_inputs(s0, vars0, known_inputs)
+    s0.add(status0 == 0)
+    can_approve = s0.check() == sat
+
+    s1, vars1, status1 = _new_base_solver(bundle)
+    _add_known_inputs(s1, vars1, known_inputs)
+    s1.add(status1 == 1)
+    can_deny = s1.check() == sat
+
+    if not can_approve and not can_deny:
+        return {
+            "status": "inconsistent_or_unsat",
+            "valid": True,
+            "message": "Nenhuma classificação válida satisfaz as restrições com esses dados.",
+        }
+
+    if can_approve and can_deny:
+        feature_names: list[str] = bundle["feature_names"]
+        used_indices = {
+            int(idx) for idx in bundle["model"].tree_.feature if int(idx) >= 0
+        }
+        relevant_features = [
+            name for i, name in enumerate(feature_names) if i in used_indices
+        ]
+        missing = [
+            f for f in relevant_features
+            if f not in known_inputs or known_inputs[f] is None
+        ]
+        return {
+            "status": "incomplete",
+            "valid": True,
+            "can_approve": True,
+            "can_deny": True,
+            "missing_candidates": missing,
+        }
+
+    decision = 0 if can_approve else 1
+    return {
+        "status": "decided",
+        "valid": True,
+        "loan_status": decision,
+        "approved": decision == 0,
+    }
 
 
 def find_counterfactual_to_approve(
@@ -180,7 +238,6 @@ def find_counterfactual_to_approve(
             val_str = str(val)
             suggested[name] = val_str
             if name in known_inputs and known_inputs[name] is not None:
-                # Comparação aproximada quando possível
                 try:
                     num_model = float(val.as_decimal(6).rstrip("?"))
                     if abs(num_model - float(known_inputs[name])) > 1e-4:
@@ -197,71 +254,72 @@ def find_counterfactual_to_approve(
         "changed_from_input": changed_from_input,
     }
 
-def _print_section(title: str, payload: dict[str, Any]) -> None:
-    print(f"\n=== {title} ===")
-    for k, v in payload.items():
-        print(f"  {k}: {v}")
+
+def optimize_max_loan_amount(
+    bundle: dict[str, Any], known_inputs: dict[str, Any]
+) -> dict[str, Any]:
+    validation = validate_known_inputs(bundle, known_inputs)
+    if not validation["valid"]:
+        return {
+            "found": False,
+            "reason": "Entrada inválida ou inconsistente.",
+            "violations": validation["violations"],
+        }
+
+    feature_names = bundle["feature_names"]
+    category_mappings = bundle.get("category_mappings", {})
+    feature_min = bundle.get("feature_min", {})
+    feature_max = bundle.get("feature_max", {})
+
+    z3_vars = create_z3_variables(feature_names, category_mappings)
+    loan_status_var = Int("loan_status")
+    path_formulas, _ = extract_tree_rules(bundle["model"], feature_names, z3_vars, loan_status_var)
+
+    opt = Optimize()
+    add_domain_and_consistency_constraints(
+        solver=opt,
+        z3_vars=z3_vars,
+        loan_status_var=loan_status_var,
+        category_mappings=category_mappings,
+        feature_min=feature_min,
+        feature_max=feature_max,
+    )
+    opt.add(*path_formulas)
+    _add_known_inputs(opt, z3_vars, known_inputs)
+    opt.add(loan_status_var == 0)
+
+    loan_amnt_var = z3_vars["loan_amnt"]
+    handle = opt.maximize(loan_amnt_var)
+
+    if opt.check() != sat:
+        return {
+            "found": False,
+            "reason": "Não é possível aprovar empréstimo com os dados informados.",
+            "violations": [],
+        }
+
+    model = opt.model()
+    max_val = model.eval(loan_amnt_var, model_completion=True)
+    return {
+        "found": True,
+        "max_loan_amnt": str(max_val),
+        "upper_bound_obj": str(opt.upper(handle)),
+    }
 
 
 def main() -> None:
     bundle = joblib.load(BUNDLE_PATH)
     cat_maps = bundle.get("category_mappings", {})
-
-    rent_code = cat_maps.get("person_home_ownership", {}).get("RENT", 3)
-    grade_d_code = cat_maps.get("loan_grade", {}).get("D", 3)
     no_default_code = cat_maps.get("cb_person_default_on_file", {}).get("N", 0)
 
-    # 1. Teste de inconsistência explícita (loan_amnt / person_income != loan_percent_income)
-    inconsistent_case = {
-        "person_income": 60000,
-        "loan_amnt": 30000,
-        "loan_percent_income": 0.10,  # esperado ~0.50
-    }
-    _print_section(
-        "1. Contrafactual com inconsistência explícita",
-        find_counterfactual_to_approve(bundle, inconsistent_case),
+    print("Completude:", check_completeness_and_decision(bundle, {"person_age": 28, "loan_amnt": 12000}))
+    print(
+        "Otimização:",
+        optimize_max_loan_amount(
+            bundle,
+            {"person_income": 75000, "cb_person_default_on_file": no_default_code},
+        ),
     )
-
-    # 2. Teste de violação de domínio (idade/renda fora do intervalo válido)
-    out_of_domain_case = {
-        "person_age": -5,
-        "person_income": 50000,
-    }
-    _print_section(
-        "2. Validação com violação de domínio",
-        validate_known_inputs(bundle, out_of_domain_case),
-    )
-
-    # 3. Teste de contrafactual em um perfil tipicamente negado (ex.: regra R12)
-    denied_profile = {
-        "person_income": 25000,
-        "loan_amnt": 15000,
-        "loan_percent_income": 0.60,
-        "person_home_ownership": rent_code,
-        "loan_grade": grade_d_code,
-        "cb_person_default_on_file": no_default_code,
-    }
-    cf_result = find_counterfactual_to_approve(bundle, denied_profile)
-    _print_section("3. Contrafactual para aprovação (perfil negado)", cf_result)
-
-    # 4. Teste de informação incompleta (se check_completeness_and_decision estiver no arquivo)
-    if "check_completeness_and_decision" in globals():
-        partial_case = {"person_age": 28, "loan_amnt": 12000}
-        _print_section(
-            "4. Verificação de completude (dados parciais)",
-            check_completeness_and_decision(bundle, partial_case),
-        )
-
-    # 5. Teste de otimização de loan_amnt (se optimize_max_loan_amount estiver no arquivo)
-    if "optimize_max_loan_amount" in globals():
-        opt_case = {
-            "person_income": 75000,
-            "cb_person_default_on_file": no_default_code,
-        }
-        _print_section(
-            "5. Otimização do valor máximo aprovado",
-            optimize_max_loan_amount(bundle, opt_case),
-        )
 
 
 if __name__ == "__main__":
