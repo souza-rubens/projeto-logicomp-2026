@@ -18,13 +18,61 @@ FEATURE_LABELS_PT: dict[str, str] = {
     "person_home_ownership": "Situação de moradia (ex.: aluguel, própria, hipoteca)",
     "person_emp_length": "Tempo de emprego (anos)",
     "loan_intent": "Finalidade do empréstimo (ex.: educação, pessoal, médico)",
-    "loan_grade": "Nota/classificação de risco do empréstimo (A a G)",
+    "loan_grade": "Nota/classificação do empréstimo no cadastro (A a G, se disponível)",
     "loan_amnt": "Valor solicitado do empréstimo",
     "loan_int_rate": "Taxa de juros do empréstimo",
     "loan_percent_income": "Percentual da renda comprometida pelo empréstimo",
     "cb_person_default_on_file": "Histórico de inadimplência no cadastro",
     "cb_person_cred_hist_length": "Tempo de histórico de crédito (anos)",
 }
+
+CORE_COMPLETENESS_FEATURES: tuple[str, ...] = (
+    "person_income",
+    "person_home_ownership",
+    "person_emp_length",
+    "loan_intent",
+    "loan_grade",
+    "loan_amnt",
+    "cb_person_default_on_file",
+)
+
+
+def _get_missing_relevant_features(
+    bundle: dict[str, Any],
+    known_inputs: dict[str, Any],
+    include_core_fallback: bool = False,
+) -> tuple[list[str], list[str]]:
+    feature_names: list[str] = bundle["feature_names"]
+    used_indices = {
+        int(idx) for idx in bundle["model"].tree_.feature if int(idx) >= 0
+    }
+    relevant_features = [
+        name for i, name in enumerate(feature_names) if i in used_indices
+    ]
+    if include_core_fallback:
+        for feat in CORE_COMPLETENESS_FEATURES:
+            if feat in feature_names and feat not in relevant_features:
+                relevant_features.append(feat)
+
+    has_income = known_inputs.get("person_income") is not None
+    can_derive_pct = (
+        known_inputs.get("loan_amnt") is not None
+        and has_income
+        and float(known_inputs["person_income"]) > 0
+    )
+
+    # loan_grade permanece livre no domínio categórico do Z3 quando omitido,
+    # sem ser cobrado ao usuário como dado faltante.
+    missing = [
+        f
+        for f in relevant_features
+        if f != "loan_grade"
+        and (f not in known_inputs or known_inputs[f] is None)
+        and not (f == "loan_percent_income" and (can_derive_pct or not has_income))
+    ]
+    missing_pt = [FEATURE_LABELS_PT.get(f, f) for f in missing]
+    return missing, missing_pt
+
 
 def validate_known_inputs(
     bundle: dict[str, Any], known_inputs: dict[str, Any]
@@ -150,7 +198,9 @@ def _add_known_inputs(solver: Solver, z3_vars: dict[str, Any], known_inputs: dic
 
 
 def check_completeness_and_decision(
-    bundle: dict[str, Any], known_inputs: dict[str, Any]
+    bundle: dict[str, Any],
+    known_inputs: dict[str, Any],
+    require_income_for_decision: bool = False,
 ) -> dict[str, Any]:
     validation = validate_known_inputs(bundle, known_inputs)
     if not validation["valid"]:
@@ -174,27 +224,25 @@ def check_completeness_and_decision(
         return {
             "status": "inconsistent_or_unsat",
             "valid": True,
-            "message": "Nenhuma classificação válida satisfaz as restrições com esses dados.",
+            "message": "Nenhuma combinação válida satisfaz as restrições com esses dados.",
         }
 
-    if can_approve and can_deny:
-        feature_names: list[str] = bundle["feature_names"]
-        used_indices = {
-            int(idx) for idx in bundle["model"].tree_.feature if int(idx) >= 0
-        }
-        relevant_features = [
-            name for i, name in enumerate(feature_names) if i in used_indices
-        ]
-        missing = [
-            f for f in relevant_features
-            if f not in known_inputs or known_inputs[f] is None
-        ]
-        missing_pt = [FEATURE_LABELS_PT.get(f, f) for f in missing]
+    has_income = known_inputs.get("person_income") is not None
+    has_pct = known_inputs.get("loan_percent_income") is not None
+    missing_key_financials = require_income_for_decision and not (has_income or has_pct)
+
+    if (can_approve and can_deny) or missing_key_financials:
+        missing, missing_pt = _get_missing_relevant_features(
+            bundle=bundle,
+            known_inputs=known_inputs,
+            include_core_fallback=missing_key_financials,
+        )
         return {
             "status": "incomplete",
             "valid": True,
-            "can_approve": True,
-            "can_deny": True,
+            "can_approve": can_approve,
+            "can_deny": can_deny,
+            "needs_more_info": True,
             "missing_candidates": missing,
             "missing_candidates_pt": missing_pt,
         }

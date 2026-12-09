@@ -57,7 +57,11 @@ def run_z3_for_intent(
         return optimize_max_loan_amount(bundle, known_inputs)
 
     # Tanto 'risk_check' quanto 'completeness' avaliam completude e decidibilidade via Z3
-    result = check_completeness_and_decision(bundle, known_inputs)
+    result = check_completeness_and_decision(
+        bundle,
+        known_inputs,
+        require_income_for_decision=(intent == "completeness"),
+    )
     result["valid"] = True
     result["requested_intent"] = intent
     return result
@@ -146,8 +150,11 @@ def run_sample_suite(bundle: dict[str, Any], client: Any, verbose: bool = False)
     for idx, msg in enumerate(samples, start=1):
         print(f"--- Cenário {idx} ---")
         print(f"Usuário: {msg}")
-        reply = handle_turn(user_message=msg, bundle=bundle, client=client, verbose=verbose)
-        print(f"Assistente: {reply}\n")
+        try:
+            reply = handle_turn(user_message=msg, bundle=bundle, client=client, verbose=verbose)
+            print(f"Assistente: {reply}\n")
+        except Exception as exc:
+            print(f"[erro] Falha no cenário {idx}: {exc}\n")
 
 
 def parse_args() -> argparse.Namespace:

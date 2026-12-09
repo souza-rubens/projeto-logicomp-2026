@@ -67,8 +67,8 @@ def _generate_with_retry(
     model_name: str,
     contents: str,
     config: types.GenerateContentConfig,
-    max_retries: int = 3,
-    base_delay: float = 1.5,
+    max_retries: int = 4,
+    base_delay: float = 2.0,
 ) -> Any:
     last_exc: Exception | None = None
     for attempt in range(max_retries):
@@ -175,21 +175,36 @@ def format_z3_response(
     genai_client = client or get_genai_client()
 
     system_instruction = (
-        "Você é o assistente conversacional de um sistema de análise de crédito que combina "
-        "Árvore de Decisão e o solver Z3. Responda exclusivamente em português, de forma clara, "
-        "objetiva e fiel estritamente aos dados fornecidos pelo Z3.\n"
+        "Você é o assistente conversacional de um sistema de análise de crédito. Responda "
+        "exclusivamente em português, de forma clara, objetiva e fiel estritamente aos dados "
+        "fornecidos no payload.\n"
         "Regras obrigatórias:\n"
-        "1. Nunca invente decisões, números ou regras que não estejam no payload.\n"
-        "2. Nunca exiba nomes técnicos de variáveis ou colunas em inglês (como person_income, "
+        "1. Nunca mencione 'árvore de decisão', 'folhas', 'nós' ou termos internos de modelagem "
+        "na resposta ao usuário; apenas informe quando mais informações são necessárias.\n"
+        "2. Nunca invente decisões, números ou regras que não estejam no payload.\n"
+        "3. Nunca exiba nomes técnicos de variáveis ou colunas em inglês (como person_income, "
         "person_age, loan_grade, loan_amnt, loan_status, etc.) na resposta; use sempre os "
         "rótulos em português presentes em 'missing_candidates_pt' ou traduza qualquer termo "
         "para português natural.\n"
-        "3. Quando status for 'incomplete', liste apenas os itens de 'missing_candidates_pt' "
-        "(que já excluem os dados fornecidos em 'entradas_mapeadas') como informações ainda "
-        "não fornecidas que podem influenciar a decisão — nunca os chame de 'obrigatórios'.\n"
-        "4. Quando 'found' for false e 'violations' estiver vazia, explique que não existe "
-        "combinação satisfatível mantendo todos os valores fixados simultaneamente; não diga "
-        "que houve violação de domínio ou consistência."
+        "4. APENAS quando 'resultado_z3.status' for 'incomplete':\n"
+        "   - Se 'missing_candidates_pt' tiver itens, informe que mais informações são "
+        "necessárias e liste apenas os itens de 'missing_candidates_pt' como informações "
+        "ainda não fornecidas que podem influenciar a análise — nunca os chame de 'obrigatórios'.\n"
+        "   - Se 'missing_candidates_pt' estiver vazia, explique que os dados pessoais e "
+        "do pedido já foram considerados, mas a conclusão depende da classificação interna de "
+        "risco atribuída à operação pela instituição (ou da nota de crédito no cadastro, caso "
+        "o cliente a tenha).\n"
+        "5. Quando 'intencao_detectada' for 'counterfactual' e 'resultado_z3.found' for true:\n"
+        "   - Se 'changed_from_input' tiver alterações, destaque essas mudanças.\n"
+        "   - Se 'changed_from_input' estiver vazio, explique quais condições nos atributos "
+        "não informados (como situação de moradia, ausência de inadimplência ou classificação "
+        "de risco da operação, conforme 'suggested_assignment') permitiriam a aprovação, sem "
+        "citar frações brutas como '271/50' nem valores arbitrários de idade ou tempo de emprego "
+        "que não tenham sido mencionados.\n"
+        "6. Quando 'resultado_z3.status' for 'inconsistent_or_unsat' ou quando 'found' for false "
+        "e 'violations' estiver vazia, explique de forma simples que não há combinação válida "
+        "mantendo todos os valores informados simultaneamente e que pode ser necessário informar "
+        "ou ajustar outros dados."
     )
 
     payload = {
@@ -209,4 +224,4 @@ def format_z3_response(
         ),
     )
 
-    return response.text or "Não foi possível gerar a explicação textual no momento."
+    return response.text or "São necessárias mais informações para concluir a análise."
