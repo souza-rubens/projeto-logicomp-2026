@@ -47,7 +47,7 @@ projeto-logicomp-2026/
 ### 1. Clonar o repositório e criar o ambiente virtual
 
 ```bash
-git clone <url-do-seu-repositorio>
+git clone https://github.com/souza-rubens/projeto-logicomp-2026.git
 cd projeto-logicomp-2026
 python -m venv .venv
 source .venv/bin/activate
