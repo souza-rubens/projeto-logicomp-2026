@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import re
+from pathlib import Path
 from typing import Any
 
 import joblib
@@ -11,6 +13,7 @@ from llm_interface import (
     format_z3_response,
     get_genai_client,
 )
+from train_tree import train_and_save_bundle
 from tree_to_z3 import BUNDLE_PATH
 from z3_queries import (
     check_completeness_and_decision,
@@ -18,15 +21,21 @@ from z3_queries import (
     optimize_max_loan_amount,
     validate_known_inputs,
 )
-from pathlib import Path
-from train_tree import train_and_save_bundle
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def ensure_bundle(bundle_path: Path) -> dict[str, Any]:
     if not bundle_path.exists():
         print(f"Bundle não encontrado em {bundle_path}. Treinando árvore automaticamente...")
-        train_and_save_bundle(output_path=bundle_path)
+        try:
+            train_and_save_bundle(output_path=bundle_path)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"Não foi possível gerar o bundle em {bundle_path}: {exc}"
+            ) from exc
     return joblib.load(bundle_path)
+
 
 def run_z3_for_intent(
     bundle: dict[str, Any],
@@ -80,14 +89,22 @@ def handle_turn(
         z3_result=z3_result,
         client=client,
     )
-def _is_noise_input(text: str) -> bool:
-    cleaned = text.strip()
+
+
+def _sanitize_input(raw: str) -> str:
+    cleaned = ANSI_ESCAPE_RE.sub("", raw)
+    for token in ("^[[A", "^[[B", "^[[C", "^[[D"):
+        cleaned = cleaned.replace(token, "")
+    return cleaned.strip()
+
+
+def _is_noise_input(cleaned: str) -> bool:
     if not cleaned:
         return True
-    # Sequências de escape ANSI ou representação visível de setas (^[[A, ^[[B, etc.)
-    if cleaned.startswith(("\x1b", "^[[", "[A", "[B", "[C", "[D")):
+    if cleaned in {"[A", "[B", "[C", "[D"}:
         return True
     return False
+
 
 def interactive_loop(bundle: dict[str, Any], client: Any, verbose: bool = False) -> None:
     print("Assistente de Análise de Crédito (Árvore de Decisão + Z3 + Gemini)")
@@ -95,14 +112,14 @@ def interactive_loop(bundle: dict[str, Any], client: Any, verbose: bool = False)
 
     while True:
         try:
-            user_message = input("Você> ")
+            raw_message = input("Você> ")
         except (EOFError, KeyboardInterrupt):
             print("\nEncerrando.")
             break
 
+        user_message = _sanitize_input(raw_message)
         if _is_noise_input(user_message):
             continue
-        user_message = user_message.strip()
         if user_message.lower() in {"sair", "exit", "quit"}:
             print("Encerrando.")
             break
@@ -134,7 +151,9 @@ def run_sample_suite(bundle: dict[str, Any], client: Any, verbose: bool = False)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Interface conversacional de análise de crédito com Z3 e Gemini.")
+    parser = argparse.ArgumentParser(
+        description="Interface conversacional de análise de crédito com Z3 e Gemini."
+    )
     parser.add_argument(
         "--bundle",
         type=str,

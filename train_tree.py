@@ -78,7 +78,41 @@ def train_and_save_bundle(
     joblib.dump(bundle, output_path)
     return bundle
 
+def compare_depths(
+    depths: tuple[int, ...] = (4, 5),
+    csv_path: Path = CSV_PATH,
+    random_state: int = 42,
+) -> None:
+    df = load_and_clean_data(csv_path)
+    encoded_df, _ = encode_categoricals(df)
+
+    feature_cols = [c for c in encoded_df.columns if c != TARGET_COL]
+    X = encoded_df[feature_cols]
+    y = encoded_df[TARGET_COL]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=random_state, stratify=y
+    )
+
+    for depth in depths:
+        clf = DecisionTreeClassifier(max_depth=depth, random_state=random_state)
+        clf.fit(X_train, y_train)
+        y_pred = clf.predict(X_test)
+
+        used_feats = [
+            feature_cols[i]
+            for i in sorted({int(idx) for idx in clf.tree_.feature if int(idx) >= 0})
+        ]
+        n_leaves = int(clf.tree_.n_leaves)
+        acc = accuracy_score(y_test, y_pred)
+
+        print(f"\n=== max_depth={depth} ===")
+        print(f"Acurácia no teste: {acc:.4f} | Folhas: {n_leaves}")
+        print(f"Atributos usados nos nós ({len(used_feats)}): {used_feats}")
+        print("Matriz de confusão:\n", confusion_matrix(y_test, y_pred))
+        print(classification_report(y_test, y_pred, digits=4))
 
 if __name__ == "__main__":
     trained_bundle = train_and_save_bundle()
     print(f"Bundle salvo em {BUNDLE_PATH} | Acurácia no teste: {trained_bundle['test_accuracy']:.4f}")
+    #compare_depths()

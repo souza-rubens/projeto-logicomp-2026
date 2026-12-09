@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any, Literal
 
 from dotenv import load_dotenv
@@ -61,6 +62,33 @@ class ExtractedCreditRequest(BaseModel):
     )
 
 
+def _generate_with_retry(
+    client: genai.Client,
+    model_name: str,
+    contents: str,
+    config: types.GenerateContentConfig,
+    max_retries: int = 3,
+    base_delay: float = 1.5,
+) -> Any:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if ("503" in msg or "UNAVAILABLE" in msg or "429" in msg) and attempt < max_retries - 1:
+                time.sleep(base_delay * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def get_genai_client() -> genai.Client:
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
@@ -84,7 +112,6 @@ def _map_categorical_labels(
         if key in category_mappings and isinstance(val, str):
             mapping = category_mappings[key]
             normalized = val.strip().upper()
-            # Busca direta ou por correspondência de chave normalizada
             matched_code: int | None = None
             for label, code in mapping.items():
                 if str(label).strip().upper() == normalized:
@@ -94,7 +121,6 @@ def _map_categorical_labels(
             if matched_code is not None:
                 known_inputs[key] = matched_code
             else:
-                # Mantém o valor bruto para que validate_known_inputs sinalize domínio inválido se aplicável
                 known_inputs[key] = val
         else:
             known_inputs[key] = val
@@ -118,8 +144,9 @@ def extract_intent_and_inputs(
         "mas não invente valores ausentes."
     )
 
-    response = genai_client.models.generate_content(
-        model=model_name,
+    response = _generate_with_retry(
+        client=genai_client,
+        model_name=model_name,
         contents=user_message,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
@@ -149,16 +176,19 @@ def format_z3_response(
 
     system_instruction = (
         "Você é o assistente conversacional de um sistema de análise de crédito que combina "
-        "Árvore de Decisão e o solver Z3. Responda em português, de forma clara, objetiva "
-        "e fiel estritamente aos dados fornecidos pelo Z3. "
+        "Árvore de Decisão e o solver Z3. Responda exclusivamente em português, de forma clara, "
+        "objetiva e fiel estritamente aos dados fornecidos pelo Z3.\n"
         "Regras obrigatórias:\n"
         "1. Nunca invente decisões, números ou regras que não estejam no payload.\n"
-        "2. Quando status for 'incomplete', liste apenas os campos em 'missing_candidates' "
-        "(que já excluem os atributos presentes em 'entradas_mapeadas') como dados ainda não "
-        "informados que podem alterar a decisão — nunca os chame de 'obrigatórios' se já foram "
-        "fornecidos nem cite campos já presentes em 'entradas_mapeadas' como faltantes.\n"
-        "3. Quando 'found' for false e 'violations' estiver vazia, explique que não existe "
-        "atribuição satisfatível mantendo todos os valores fixados simultaneamente; não diga "
+        "2. Nunca exiba nomes técnicos de variáveis ou colunas em inglês (como person_income, "
+        "person_age, loan_grade, loan_amnt, loan_status, etc.) na resposta; use sempre os "
+        "rótulos em português presentes em 'missing_candidates_pt' ou traduza qualquer termo "
+        "para português natural.\n"
+        "3. Quando status for 'incomplete', liste apenas os itens de 'missing_candidates_pt' "
+        "(que já excluem os dados fornecidos em 'entradas_mapeadas') como informações ainda "
+        "não fornecidas que podem influenciar a decisão — nunca os chame de 'obrigatórios'.\n"
+        "4. Quando 'found' for false e 'violations' estiver vazia, explique que não existe "
+        "combinação satisfatível mantendo todos os valores fixados simultaneamente; não diga "
         "que houve violação de domínio ou consistência."
     )
 
@@ -169,8 +199,9 @@ def format_z3_response(
         "resultado_z3": z3_result,
     }
 
-    response = genai_client.models.generate_content(
-        model=model_name,
+    response = _generate_with_retry(
+        client=genai_client,
+        model_name=model_name,
         contents=json.dumps(payload, ensure_ascii=False, indent=2),
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,

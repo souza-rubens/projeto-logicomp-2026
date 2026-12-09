@@ -12,6 +12,19 @@ from tree_to_z3 import (
     extract_tree_rules,
 )
 
+FEATURE_LABELS_PT: dict[str, str] = {
+    "person_age": "Idade (anos)",
+    "person_income": "Renda anual",
+    "person_home_ownership": "Situação de moradia (ex.: aluguel, própria, hipoteca)",
+    "person_emp_length": "Tempo de emprego (anos)",
+    "loan_intent": "Finalidade do empréstimo (ex.: educação, pessoal, médico)",
+    "loan_grade": "Nota/classificação de risco do empréstimo (A a G)",
+    "loan_amnt": "Valor solicitado do empréstimo",
+    "loan_int_rate": "Taxa de juros do empréstimo",
+    "loan_percent_income": "Percentual da renda comprometida pelo empréstimo",
+    "cb_person_default_on_file": "Histórico de inadimplência no cadastro",
+    "cb_person_cred_hist_length": "Tempo de histórico de crédito (anos)",
+}
 
 def validate_known_inputs(
     bundle: dict[str, Any], known_inputs: dict[str, Any]
@@ -176,12 +189,14 @@ def check_completeness_and_decision(
             f for f in relevant_features
             if f not in known_inputs or known_inputs[f] is None
         ]
+        missing_pt = [FEATURE_LABELS_PT.get(f, f) for f in missing]
         return {
             "status": "incomplete",
             "valid": True,
             "can_approve": True,
             "can_deny": True,
             "missing_candidates": missing,
+            "missing_candidates_pt": missing_pt,
         }
 
     decision = 0 if can_approve else 1
