@@ -1,40 +1,88 @@
 # Análise de Risco de Crédito com LLM e Z3
 
-Sistema híbrido de apoio à decisão para análise de concessão de crédito, desenvolvido como trabalho prático da disciplina de **Lógica para Computação**. O projeto combina a flexibilidade de Modelos de Linguagem de Grande Escala (**LLMs**) para interação em linguagem natural com o rigor matemático do SMT solver **Z3** para garantir a conformidade lógica das decisões[cite: 1].
+Sistema híbrido de apoio à decisão para análise de concessão de crédito, desenvolvido como trabalho prático da disciplina de **Lógica para Computação** (IFCE). O projeto combina a flexibilidade de Modelos de Linguagem de Grande Escala (**Gemini / `google-genai`**) para interação em linguagem natural com o rigor matemático do SMT solver **Z3** para garantir a conformidade lógica das decisões extraídas de uma Árvore de Decisão.
 
-## 🎯 Objetivo
+## Objetivo
 
-Investigar e implementar a integração entre aprendizado de máquina, raciocínio simbólico e processamento de linguagem natural[cite: 1]:
-1. **Árvore de Decisão (`scikit-learn`):** Treinada sobre dados reais de risco de crédito (`Credit Risk Dataset`) para classificar solicitações entre baixo risco (`loan_status = 0`, aprovado) e alto risco (`loan_status = 1`, negado)[cite: 1, 2, 3].
-2. **Extração Simbólica (`Z3 Solver`):** Conversão automática de todos os caminhos da árvore treinada em fórmulas lógicas (implicações), respeitando restrições de domínio e relações matemáticas entre variáveis (como a proporção entre valor do empréstimo e renda)[cite: 3, 5].
-3. **Interface Conversacional (`LLM`):** Interpretação das solicitações dos usuários em linguagem natural para extração de atributos estruturados, execução de consultas formais no Z3 e tradução dos resultados de volta ao usuário[cite: 1, 3].
+Integrar aprendizado de máquina, raciocínio simbólico e processamento de linguagem natural em um fluxo auditável:
 
-## ✨ Funcionalidades
+1. **Árvore de Decisão (`scikit-learn`):** Treinada sobre o *Credit Risk Dataset* com profundidade controlada (`max_depth=4`) para classificar solicitações entre baixo risco (`loan_status = 0`, aprovado) e alto risco (`loan_status = 1`, negado).
+2. **Extração Simbólica (`Z3 Solver`):** Conversão automática de todos os caminhos da árvore treinada em implicações lógicas no Z3, acrescidas de restrições globais de domínio e consistência matemática (como `loan_amnt == loan_percent_income * person_income`).
+3. **Interface Conversacional (`google-genai` + `Pydantic`):** Extração estruturada de intenções e atributos a partir de perguntas em português, execução das consultas formais no Z3 e tradução fiel dos resultados para linguagem natural.
 
-O sistema suporta quatro fluxos principais de consulta fundamentados no modelo lógico[cite: 3, 4]:
+## Funcionalidades
 
-* **Análise de Risco:** Avalia se uma solicitação completa resulta em aprovação ou negação de acordo com as regras da árvore[cite: 3].
-* **Detecção de Informações Incompletas:** Identifica quando os dados fornecidos são insuficientes para uma decisão conclusiva (quando tanto aprovação quanto negação ainda são satisfatíveis) e solicita os atributos faltantes[cite: 4].
-* **Explicação Contrafactual:** Para pedidos negados, utiliza o Z3 para encontrar alterações viáveis nos atributos do solicitante ou nas condições do empréstimo que inverteriam o resultado para aprovação[cite: 4, 5].
-* **Otimização de Crédito:** Calcula o valor máximo de empréstimo (`loan_amnt`) que o usuário pode solicitar mantendo suas demais características inalteradas e garantindo a classificação de baixo risco[cite: 4, 5].
+O sistema suporta quatro fluxos principais de consulta fundamentados no modelo lógico, além de validação explícita de entrada:
 
-## 📊 Dataset
+* **Análise de Risco (`risk_check`):** Avalia se uma solicitação completa resulta em aprovação ou negação de acordo com as regras da árvore.
+* **Detecção de Informações Incompletas (`completeness`):** Identifica quando os dados fornecidos são insuficientes para fechar uma decisão (quando tanto `loan_status == 0` quanto `loan_status == 1` ainda são satisfatíveis) e aponta em português apenas os atributos relevantes da árvore que ainda faltam.
+* **Explicação Contrafactual (`counterfactual`):** Para perfis negados, verifica se existe atribuição satisfatível que leve à aprovação (`loan_status == 0`) mantendo os parâmetros fixados, ou informa quando não há solução sem relaxar premissas.
+* **Otimização de Crédito (`optimize_loan_amount`):** Utiliza o `Optimize` do Z3 para calcular o valor máximo de empréstimo (`loan_amnt`) que o usuário pode solicitar mantendo suas características informadas e garantindo a aprovação.
+* **Validação Explícita de Domínio e Consistência:** Verifica limites válidos das variáveis e a relação entre valor do empréstimo, renda anual e percentual comprometido antes de acionar o solver.
 
-* **Base:** [Credit Risk Dataset](https://www.kaggle.com/datasets/laotse/credit-risk-dataset) (32.581 registros e 12 atributos)[cite: 1, 2].
-* **Atributos principais:** Idade, renda anual, situação de moradia, tempo de emprego, finalidade e grau do empréstimo, valor solicitado, taxa de juros, comprometimento de renda (`loan_percent_income`), histórico de inadimplência e tempo de histórico de crédito[cite: 2].
+## Estrutura do Projeto
 
-## 🛠️ Tecnologias Utilizadas
+```text
+projeto-logicomp-2026/
+├── data/
+│   └── credit_risk_dataset.csv       # Base de dados (não versionada no Git)
+├── artifacts/
+│   └── decision_tree_bundle.joblib   # Modelo treinado e metadados (gerado automaticamente)
+├── train_tree.py                     # Pré-processamento, treino da árvore e exportação do bundle
+├── tree_to_z3.py                     # Conversão da árvore em regras Z3 e restrições de domínio
+├── z3_queries.py                     # Validação explícita e consultas (completude, contrafactual, otimização)
+├── llm_interface.py                  # Extração estruturada e geração de respostas via google-genai
+├── main.py                           # Orquestrador CLI (modo interativo e bateria de cenários)
+├── requirements.txt                  # Dependências Python do projeto
+└── README.md
+```
 
-* **Python 3**
-* **Scikit-Learn & Pandas** (pré-processamento, treinamento e avaliação da `DecisionTreeClassifier`)[cite: 3]
-* **Z3 Theorem Prover (`z3-solver`)** (verificação de satisfatibilidade, consequência lógica e otimização)[cite: 1, 5]
-* **LLM API** (extração de entidades/parâmetros e geração de respostas explicativas)[cite: 3]
+## Dataset
 
-## 🚀 Como Executar
+* **Base:** [Credit Risk Dataset](https://www.kaggle.com/datasets/laotse/credit-risk-dataset) (32.581 registros e 12 atributos; linhas com valores ausentes são removidas no pré-processamento).
+* **Atributos:** Idade (`person_age`), renda anual (`person_income`), situação de moradia (`person_home_ownership`), tempo de emprego (`person_emp_length`), finalidade (`loan_intent`), nota de risco (`loan_grade`), valor solicitado (`loan_amnt`), taxa de juros (`loan_int_rate`), comprometimento da renda (`loan_percent_income`), histórico de inadimplência (`cb_person_default_on_file`) e tempo de histórico de crédito (`cb_person_cred_hist_length`).
 
-*(Adicione aqui as instruções específicas de instalação e execução assim que estruturar os arquivos do projeto)*
+## Como Executar
+
+### 1. Clonar o repositório e criar o ambiente virtual
 
 ```bash
-# Exemplo de estrutura sugerida
+git clone <url-do-seu-repositorio>
+cd projeto-logicomp-2026
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+```
+
+### 2. Preparar o dataset e a chave da API
+
+1. Coloque o arquivo `credit_risk_dataset.csv` dentro da pasta `data/`.
+2. Crie um arquivo `.env` na raiz do projeto com sua chave da API do Gemini:
+
+```env
+GEMINI_API_KEY=sua_chave_aqui
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+### 3. Executar a aplicação
+
+Você pode rodar diretamente o `main.py` — caso `artifacts/decision_tree_bundle.joblib` ainda não exista, o modelo será treinado e salvo automaticamente na primeira execução:
+
+```bash
+# Modo conversacional interativo
 python main.py
+
+# Modo interativo exibindo intenção, entradas mapeadas e retorno bruto do Z3
+python main.py --verbose
+
+# Bateria automática de cenários de teste
+python main.py --samples --verbose
+```
+
+Também é possível executar cada módulo isoladamente para inspeção técnica:
+
+```bash
+python train_tree.py   # Treina a árvore e gera o bundle em artifacts/
+python tree_to_z3.py   # Exibe todas as regras lógicas extraídas da árvore
+python z3_queries.py   # Executa testes diretos no solver Z3
+```
